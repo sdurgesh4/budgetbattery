@@ -29,6 +29,15 @@ object Store {
     var balance = 0.0
     var incomeDay = 1
     var ready = false
+    var lastSeen = 0L
+    private val log = mutableListOf<String>()
+
+    @Synchronized fun addLog(s: String) {
+        log.add(0, s.replace(Regex("[0-9]{9,}"), "#"))
+        if (log.size > 30) log.removeAt(log.size - 1)
+    }
+
+    @Synchronized fun logs(): List<String> = log.toList()
 
     @Synchronized fun init(c: Context) {
         if (file != null) return
@@ -85,9 +94,12 @@ object Store {
 
 object Parser {
     private val amt = Regex("(?i)(?:\\brs\\.?|\\binr|₹)\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)")
-    private val skip = listOf("otp", "one time password", "will be debited", "request", "due on", "due date", "offer", "apply now", "pre-approved", "statement")
-    private val dr = Regex("\\b(debited|spent|paid|sent|withdrawn|purchase|deducted)\\b")
-    private val cr = Regex("\\b(credited|received|deposited|refund|refunded)\\b")
+    var reason = ""
+    private val skipRe = Regex("(?i)\\b(otp|one time password|will be debited|requested|collect request|due date|apply now|pre-approved)\\b")
+    private val amt2 = Regex("(?i)\\b(?:debited|credited|dr|cr)\\s*(?:by|with|for|of)?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)")
+    private val upiV = Regex("(?i)\\bUPI[/-](?:P2[MA][/-])?[0-9]+[/-]([A-Za-z][A-Za-z0-9 &.]{2,25})")
+    private val dr = Regex("\\b(debited|debit|dr|spent|paid|sent|withdrawn|withdrawal|purchase|deducted)\\b")
+    private val cr = Regex("\\b(credited|cr|received|deposited|refund|refunded)\\b")
     private val ven = Regex("(?i)\\b(?:paid to|sent to|trf to|transfer to|to|at|by|from|towards|info[:\\- ]+)\\s+(?:vpa\\s+)?([A-Za-z0-9][A-Za-z0-9 &@._*-]{2,30})")
     private val cut = Regex("(?i)\\s+(on|ref|via|upi|txn|avl|using|from|for|dated|date|credited|debited)\\b|[.,;(]")
     private val bad = listOf("your ", "you ", "the ", "my ", "rs ", "account", "bank", "xx", "card", "upi", "ref", "inr", "rs.")
@@ -121,24 +133,27 @@ object Parser {
     fun parse(pkg: String, title: String, body: String, ts: Long): Txn? {
         val text = "$title. $body".replace("\n", " ")
         val low = text.lowercase()
-        if (skip.any { low.contains(it) }) return null
-        val m = amt.findAll(text).firstOrNull { r ->
+        if (skipRe.containsMatchIn(low)) { reason = "skipped: OTP, request or offer word"; return null }
+        var raw = amt.findAll(text).firstOrNull { r ->
             val pre = text.substring(maxOf(0, r.range.first - 20), r.range.first).lowercase()
             !pre.contains("bal") && !pre.contains("limit")
-        } ?: return null
-        val amount = m.groupValues[1].replace(",", "").toDoubleOrNull() ?: return null
-        if (amount <= 0) return null
+        }?.groupValues?.get(1)
+        if (raw == null) raw = amt2.find(text)?.groupValues?.get(1)
+        val amount = raw?.replace(",", "")?.toDoubleOrNull()
+        if (amount == null || amount <= 0) { reason = "no amount found"; return null }
         val d = dr.find(low)?.range?.first ?: Int.MAX_VALUE
         val c = cr.find(low)?.range?.first ?: Int.MAX_VALUE
-        if (d == Int.MAX_VALUE && c == Int.MAX_VALUE) return null
+        if (d == Int.MAX_VALUE && c == Int.MAX_VALUE) { reason = "no debit or credit word"; return null }
         val debit = d < c
         val bank = banks.entries.firstOrNull { low.contains(it.key) }?.value ?: apps[pkg] ?: title.take(14).ifBlank { "Unknown" }
         val vendor = vendorOf(text)
         val id = System.currentTimeMillis() * 1000 + (0..999).random()
+        reason = "ok"
         return Txn(id, ts, amount, debit, bank, vendor, categorize(vendor, low, debit), text.take(200))
     }
 
     private fun vendorOf(t: String): String {
+        upiV.find(t)?.let { m -> val u = m.groupValues[1].trim(); if (u.length >= 3) return u.take(24) }
         for (m in ven.findAll(t)) {
             var v = m.groupValues[1]
             cut.find(v)?.let { v = v.substring(0, it.range.first) }
@@ -232,7 +247,7 @@ object Notifier {
         val title = (if (t.debit) "Spent " else "Received ") + fmt(t.amount) + " · " + t.vendor
         val body = "Balance " + fmt(Store.balance) + ". Lasts " + span + "."
         val pi = PendingIntent.getActivity(c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val n = Notification.Builder(c, "bal").setSmallIcon(android.R.drawable.ic_dialog_info)
+        val n = Notification.Builder(c, "bal").setSmallIcon(R.drawable.ic_stat)
             .setContentTitle(title).setContentText(body)
             .setStyle(Notification.BigTextStyle().bigText(body))
             .setContentIntent(pi).setAutoCancel(true).build()
@@ -241,14 +256,24 @@ object Notifier {
 }
 
 class NotifService : NotificationListenerService() {
+    private val moneyish = Regex("(?i)\\b(rs|inr|debited|credited|dr|cr)\\b|₹")
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (sbn.packageName == packageName) return
         Store.init(applicationContext)
+        Store.lastSeen = System.currentTimeMillis()
         if (!Store.ready) return
         val e = sbn.notification.extras
         val title = e.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
         val body = (e.getCharSequence(Notification.EXTRA_BIG_TEXT) ?: e.getCharSequence(Notification.EXTRA_TEXT))?.toString() ?: ""
-        val t = Parser.parse(sbn.packageName, title, body, sbn.postTime) ?: return
-        if (Store.add(t)) Notifier.alert(applicationContext, t)
+        val head = sbn.packageName.substringAfterLast('.') + " | " + title.take(20) + " | " + body.take(150).replace("\n", " ")
+        val t = Parser.parse(sbn.packageName, title, body, sbn.postTime)
+        if (t == null) {
+            if (moneyish.containsMatchIn("$title $body")) Store.addLog(head + " => " + Parser.reason)
+            return
+        }
+        val added = Store.add(t)
+        Store.addLog(head + " => " + (if (added) "ADDED " + (if (t.debit) "debit " else "credit ") + t.amount + " " + t.vendor else "duplicate ignored"))
+        if (added) Notifier.alert(applicationContext, t)
     }
 }

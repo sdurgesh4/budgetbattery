@@ -302,6 +302,15 @@ fun SettingsTab(tick: Int, edit: () -> Unit) {
             TextButton(onClick = edit) { Text("Edit income and balance", color = GREEN) }
         }
         Panel {
+            Text("Diagnostics", color = Color.White, fontWeight = FontWeight.Bold)
+            val ls = Store.lastSeen
+            Text("Last notification seen: " + (if (ls == 0L) "none yet" else SimpleDateFormat("d MMM, h:mm:ss a", Locale.getDefault()).format(Date(ls))),
+                color = MUTED, fontSize = 12.sp)
+            val lg = Store.logs()
+            if (lg.isEmpty()) Text("No money notifications seen yet.", color = MUTED, fontSize = 12.sp)
+            lg.forEach { Text(it, color = MUTED, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp)) }
+        }
+        Panel {
             Text("Add cash entry", color = Color.White, fontWeight = FontWeight.Bold)
             Field("Amount (₹)", amt) { amt = it }
             OutlinedTextField(who, { who = it }, label = { Text("Note or shop") }, singleLine = true, modifier = Modifier.fillMaxWidth())
