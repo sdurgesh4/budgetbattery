@@ -3,6 +3,8 @@ package com.budgetbattery
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -48,6 +50,8 @@ val GREEN = Color(0xFF22D3A6)
 val AMBER = Color(0xFFFFB020)
 val RED = Color(0xFFFF5470)
 val MUTED = Color(0xFF8B93A7)
+val PAL = listOf(Color(0xFF22D3A6), Color(0xFF5B8DEF), Color(0xFFFFB020), Color(0xFFFF5470),
+    Color(0xFFB07CFF), Color(0xFF2BC4E8), Color(0xFFFF8A4C), Color(0xFF9BE15D))
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,6 +70,25 @@ fun openAccess(c: Context) {
     c.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
+fun smsOn(c: Context): Boolean =
+    c.checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
+
+fun permsNeeded(c: Context): Array<String> {
+    val all = mutableListOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS)
+    if (Build.VERSION.SDK_INT >= 33) all.add(Manifest.permission.POST_NOTIFICATIONS)
+    return all.filter { c.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }.toTypedArray()
+}
+
+fun startImport(c: Context) {
+    val app = c.applicationContext
+    Thread {
+        val n = SmsImport.run(app, 90)
+        Store.imported = true
+        Store.save()
+        Store.addLog("Scan done: $n new bank SMS from the last 90 days")
+    }.start()
+}
+
 fun addManual(a: String, who: String, debit: Boolean) {
     val v = a.toDoubleOrNull() ?: return
     val name = who.ifBlank { "Cash" }
@@ -75,33 +98,47 @@ fun addManual(a: String, who: String, debit: Boolean) {
 
 @Composable
 fun App() {
+    val ctx = LocalContext.current
     var tick by remember { mutableIntStateOf(0) }
     var tab by remember { mutableIntStateOf(0) }
+    var off by remember { mutableIntStateOf(0) }
     var setup by remember { mutableStateOf(!Store.ready) }
-    val perm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val perm = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (smsOn(ctx)) startImport(ctx)
+    }
+    val askPerm = {
+        val need = permsNeeded(ctx)
+        if (need.isEmpty()) startImport(ctx) else perm.launch(need)
+    }
     LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= 33) perm.launch(Manifest.permission.POST_NOTIFICATIONS)
+        val need = permsNeeded(ctx)
+        if (need.isNotEmpty()) perm.launch(need) else if (!Store.imported) startImport(ctx)
         while (true) { delay(2000); tick++ }
     }
     Box(Modifier.fillMaxSize().background(BG)) {
-        if (setup) Setup { setup = false }
-        else Scaffold(
-            containerColor = BG,
-            bottomBar = {
-                NavigationBar(containerColor = CARD) {
-                    val names = listOf("Home", "Spends", "Settings")
-                    val icons = listOf("🔋", "🧾", "⚙️")
-                    names.forEachIndexed { i, n ->
-                        NavigationBarItem(selected = tab == i, onClick = { tab = i }, icon = { Text(icons[i]) }, label = { Text(n) })
+        if (setup) {
+            Setup { setup = false }
+        } else {
+            Scaffold(
+                containerColor = BG,
+                bottomBar = {
+                    NavigationBar(containerColor = CARD) {
+                        val names = listOf("Home", "Spends", "Budget", "Banks", "Settings")
+                        val icons = listOf("🔋", "🧾", "🎯", "🏦", "⚙️")
+                        names.forEachIndexed { i, n ->
+                            NavigationBarItem(selected = tab == i, onClick = { tab = i }, icon = { Text(icons[i]) }, label = { Text(n, fontSize = 10.sp) })
+                        }
                     }
                 }
-            }
-        ) { pad ->
-            Box(Modifier.padding(pad)) {
-                when (tab) {
-                    0 -> Home(tick)
-                    1 -> Spends(tick)
-                    else -> SettingsTab(tick) { setup = true }
+            ) { pad ->
+                Box(Modifier.padding(pad)) {
+                    when (tab) {
+                        0 -> Home(tick, off, { off = it }, askPerm)
+                        1 -> Spends(tick, off) { off = it }
+                        2 -> Budgets(tick, off) { off = it }
+                        3 -> Banks(tick)
+                        else -> SettingsTab(tick, askPerm) { setup = true }
+                    }
                 }
             }
         }
@@ -164,7 +201,39 @@ fun Stat(t: String, v: String, c: Color, mod: Modifier) {
     Card(mod, shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = CARD)) {
         Column(Modifier.padding(14.dp)) {
             Text(t, color = MUTED, fontSize = 12.sp)
-            Text(v, color = c, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text(v, color = c, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+fun MonthBar(off: Int, set: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+        TextButton(onClick = { set(off - 1) }) { Text("‹", color = GREEN, fontSize = 24.sp) }
+        Text(Forecast.monthLabel(off), color = Color.White, fontWeight = FontWeight.Bold)
+        TextButton(onClick = { if (off < 0) set(off + 1) }) { Text("›", color = if (off < 0) GREEN else TRACK, fontSize = 24.sp) }
+    }
+}
+
+@Composable
+fun Donut(rows: List<Pair<String, Double>>) {
+    val tot = rows.sumOf { it.second }.coerceAtLeast(1.0)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Canvas(Modifier.size(130.dp)) {
+            var a = -90f
+            rows.forEachIndexed { i, r ->
+                val sw = (r.second / tot * 360).toFloat()
+                drawArc(PAL[i % PAL.size], a, maxOf(sw - 2f, 0.5f), false, Offset(14f, 14f), Size(size.width - 28f, size.height - 28f), style = Stroke(28f))
+                a += sw
+            }
+        }
+        Column(Modifier.padding(start = 16.dp)) {
+            rows.forEachIndexed { i, r ->
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 2.dp)) {
+                    Box(Modifier.size(10.dp).clip(RoundedCornerShape(5.dp)).background(PAL[i % PAL.size]))
+                    Text("  " + r.first + "  " + Notifier.fmt(r.second), color = Color.White, fontSize = 13.sp)
+                }
+            }
         }
     }
 }
@@ -189,17 +258,24 @@ fun Breakdown(title: String, data: Map<String, Double>) {
 }
 
 @Composable
-fun Home(tick: Int) {
+fun Home(tick: Int, off: Int, setOff: (Int) -> Unit, askPerm: () -> Unit) {
     val ctx = LocalContext.current
     val r = Forecast.compute()
     val col = if (r.pct > 40) GREEN else if (r.pct > 15) AMBER else RED
     val d = SimpleDateFormat("d MMM", Locale.getDefault()).format(Date(r.date))
-    val m = Forecast.month()
+    val m = Forecast.month(off)
     val out = m.filter { it.debit }
+    val spent = out.sumOf { it.amount }
+    val got = m.filter { !it.debit }.sumOf { it.amount }
     val unk = Store.all().count { it.debit && it.category == "Unknown" }
+    val missN = Store.misses().size
     val short = r.days < r.daysToIncome
+    val cats = out.groupBy { it.category }.map { e -> Pair(e.key, e.value.sumOf { it.amount }) }.sortedByDescending { it.second }
+    val top = cats.take(6) + (if (cats.size > 6) listOf(Pair("Others", cats.drop(6).sumOf { it.second })) else emptyList())
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (!listenerOn(ctx)) item { Banner("Turn on notification access to track spends.", "Open") { openAccess(ctx) } }
+        if (!smsOn(ctx)) item { Banner("Allow SMS to read every bank message. If no popup shows, use Settings, Open app permissions.", "Allow") { askPerm() } }
+        if (!listenerOn(ctx) && !smsOn(ctx)) item { Banner("Or turn on notification access.", "Open") { openAccess(ctx) } }
+        if (missN > 0) item { Banner("$missN bank SMS were not understood. Open Spends to review.", null) { } }
         if (unk > 0) item { Banner("$unk spends need a label. Tap them in Spends.", null) { } }
         item {
             Panel {
@@ -214,7 +290,7 @@ fun Home(tick: Int) {
                         }
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("${r.pct}%", color = col, fontSize = 46.sp, fontWeight = FontWeight.Bold)
-                            Text(Notifier.fmt(Store.balance), color = MUTED)
+                            Text(Notifier.fmt(Store.balanceNow()), color = MUTED)
                         }
                     }
                 }
@@ -228,14 +304,21 @@ fun Home(tick: Int) {
                 )
             }
         }
+        item { MonthBar(off, setOff) }
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Stat("Spent", Notifier.fmt(out.sumOf { it.amount }), RED, Modifier.weight(1f))
-                Stat("Received", Notifier.fmt(m.filter { !it.debit }.sumOf { it.amount }), GREEN, Modifier.weight(1f))
-                Stat("Avg per day", Notifier.fmt(r.avg), Color.White, Modifier.weight(1f))
+                Stat("Spent", Notifier.fmt(spent), RED, Modifier.weight(1f))
+                Stat("Received", Notifier.fmt(got), GREEN, Modifier.weight(1f))
+                Stat("Net", Notifier.fmt(got - spent), if (got >= spent) GREEN else RED, Modifier.weight(1f))
             }
         }
-        item { Breakdown("By category", out.groupBy { it.category }.mapValues { e -> e.value.sumOf { it.amount } }) }
+        item {
+            Panel {
+                Text("Where your money went", color = Color.White, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(10.dp))
+                if (top.isEmpty()) Text("No spends this month", color = MUTED) else Donut(top)
+            }
+        }
         item { Breakdown("By bank", out.groupBy { it.bank }.mapValues { e -> e.value.sumOf { it.amount } }) }
     }
 }
@@ -261,29 +344,42 @@ fun LabelDialog(t: Txn, close: () -> Unit) {
 }
 
 @Composable
-fun Spends(tick: Int) {
-    var only by remember { mutableStateOf(false) }
-    var pick by remember { mutableStateOf<Txn?>(null) }
-    val df = remember { SimpleDateFormat("d MMM, h:mm a", Locale.getDefault()) }
-    val rows = Store.all().filter { !only || it.category == "Unknown" }
-    pick?.let { LabelDialog(it) { pick = null } }
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(!only, { only = false }, { Text("All") })
-            FilterChip(only, { only = true }, { Text("Needs label") })
+fun AmountDialog(m: Miss, debit: Boolean, close: () -> Unit) {
+    var a by remember { mutableStateOf(Parser.loose(m.body)) }
+    var v by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = close, containerColor = CARD,
+        title = { Text(if (debit) "Add as spend" else "Add as received") },
+        text = {
+            Column {
+                Field("Amount (₹)", a) { a = it }
+                OutlinedTextField(v, { v = it }, label = { Text("Shop or person") }, singleLine = true)
+            }
+        },
+        confirmButton = { TextButton(onClick = { Store.addFromMiss(m, a.toDoubleOrNull(), debit, v); close() }) { Text("Add") } },
+        dismissButton = { TextButton(onClick = close) { Text("Cancel") } }
+    )
+}
+
+@Composable
+fun Missed(list: List<Miss>, back: () -> Unit) {
+    var dlg by remember { mutableStateOf<Pair<Miss, Boolean>?>(null) }
+    dlg?.let { AmountDialog(it.first, it.second) { dlg = null } }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Messages the app did not understand", color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                TextButton(onClick = back) { Text("Back", color = GREEN) }
+            }
         }
-        LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (rows.isEmpty()) item { Text("No transactions yet.", color = MUTED) }
-            items(rows, key = { it.id }) { t ->
-                val unknown = t.category == "Unknown"
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(CARD).clickable { pick = t }.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(t.vendor, color = Color.White, fontWeight = FontWeight.SemiBold)
-                        Text("${t.bank} · ${if (unknown) "Tap to label" else t.category} · ${df.format(Date(t.ts))}",
-                            color = if (unknown) AMBER else MUTED, fontSize = 12.sp)
-                    }
-                    Text((if (t.debit) "-" else "+") + Notifier.fmt(t.amount), color = if (t.debit) RED else GREEN, fontWeight = FontWeight.Bold)
+        if (list.isEmpty()) item { Text("Nothing to review.", color = MUTED) }
+        items(list) { m ->
+            Panel {
+                Text(m.body.take(220), color = Color.White, fontSize = 13.sp)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { dlg = Pair(m, true) }) { Text("Spent", color = RED) }
+                    TextButton(onClick = { dlg = Pair(m, false) }) { Text("Received", color = GREEN) }
+                    TextButton(onClick = { Store.dismissMiss(m.body) }) { Text("Dismiss", color = MUTED) }
                 }
             }
         }
@@ -291,24 +387,156 @@ fun Spends(tick: Int) {
 }
 
 @Composable
-fun SettingsTab(tick: Int, edit: () -> Unit) {
+fun Spends(tick: Int, off: Int, setOff: (Int) -> Unit) {
+    var f by remember { mutableIntStateOf(0) }
+    var q by remember { mutableStateOf("") }
+    var review by remember { mutableStateOf(false) }
+    var pick by remember { mutableStateOf<Txn?>(null) }
+    val df = remember { SimpleDateFormat("d MMM, h:mm a", Locale.getDefault()) }
+    val misses = Store.misses()
+    val base = if (f == 3) Store.all() else Forecast.month(off)
+    val rows = base.filter {
+        when (f) {
+            1 -> it.debit
+            2 -> !it.debit
+            3 -> it.debit && it.category == "Unknown"
+            else -> true
+        }
+    }.filter { q.isBlank() || it.vendor.contains(q, true) || it.category.contains(q, true) || it.bank.contains(q, true) }
+    pick?.let { LabelDialog(it) { pick = null } }
+    if (review) {
+        Missed(misses) { review = false }
+    } else {
+        Column(Modifier.fillMaxSize()) {
+            Column(Modifier.padding(horizontal = 16.dp)) {
+                MonthBar(off, setOff)
+                OutlinedTextField(q, { q = it }, label = { Text("Search shop, category or bank") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(f == 0, { f = 0 }, { Text("All") })
+                    FilterChip(f == 1, { f = 1 }, { Text("Spent") })
+                    FilterChip(f == 2, { f = 2 }, { Text("Received") })
+                    FilterChip(f == 3, { f = 3 }, { Text("Label") })
+                }
+            }
+            LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (misses.isNotEmpty()) item { Banner("${misses.size} bank SMS were not understood.", "Review") { review = true } }
+                if (rows.isEmpty()) item { Text("No transactions here.", color = MUTED) }
+                items(rows) { t ->
+                    val unknown = t.category == "Unknown"
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(CARD).clickable { pick = t }.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(t.vendor, color = Color.White, fontWeight = FontWeight.SemiBold)
+                            Text("${t.bank} · ${if (unknown) "Tap to label" else t.category} · ${df.format(Date(t.ts))}",
+                                color = if (unknown) AMBER else MUTED, fontSize = 12.sp)
+                        }
+                        Text((if (t.debit) "-" else "+") + Notifier.fmt(t.amount), color = if (t.debit) RED else GREEN, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun BudgetDialog(cat: String, close: () -> Unit) {
+    var v by remember { mutableStateOf(Store.budgets[cat]?.toLong()?.toString() ?: "") }
+    AlertDialog(
+        onDismissRequest = close, containerColor = CARD,
+        title = { Text("$cat budget per month") },
+        text = { Field("Amount (₹)", v) { v = it } },
+        confirmButton = { TextButton(onClick = { Store.setBudget(cat, v.toDoubleOrNull() ?: 0.0); close() }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = { Store.setBudget(cat, 0.0); close() }) { Text("Remove") } }
+    )
+}
+
+@Composable
+fun Budgets(tick: Int, off: Int, setOff: (Int) -> Unit) {
+    var pick by remember { mutableStateOf<String?>(null) }
+    val m = Forecast.month(off)
+    val by = m.filter { it.debit }.groupBy { it.category }.mapValues { e -> e.value.sumOf { it.amount } }
+    val spent = by.values.sum()
+    val got = m.filter { !it.debit }.sumOf { it.amount }
+    val names = (Parser.names() + by.keys + Store.budgets.keys).distinct().sortedByDescending { by[it] ?: 0.0 }
+    pick?.let { BudgetDialog(it) { pick = null } }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { MonthBar(off, setOff) }
+        item {
+            Panel {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column { Text("Income", color = MUTED, fontSize = 12.sp); Text(Notifier.fmt(got), color = GREEN, fontWeight = FontWeight.Bold) }
+                    Column { Text("Spent", color = MUTED, fontSize = 12.sp); Text(Notifier.fmt(spent), color = RED, fontWeight = FontWeight.Bold) }
+                    Column { Text("Saved", color = MUTED, fontSize = 12.sp); Text(Notifier.fmt(got - spent), color = Color.White, fontWeight = FontWeight.Bold) }
+                }
+            }
+        }
+        items(names) { c ->
+            val sp = by[c] ?: 0.0
+            val b = Store.budgets[c] ?: 0.0
+            val ratio = if (b > 0) (sp / b).toFloat() else 0f
+            val bc = if (ratio >= 1f) RED else if (ratio >= 0.8f) AMBER else GREEN
+            Panel(Modifier.clickable { pick = c }) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(c, color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text(Notifier.fmt(sp) + (if (b > 0) " / " + Notifier.fmt(b) else ""), color = MUTED)
+                }
+                if (b > 0) {
+                    LinearProgressIndicator(progress = { ratio.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp), color = bc, trackColor = TRACK)
+                } else {
+                    Text("Tap to set a monthly budget", color = MUTED, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun Banks(tick: Int) {
+    val a = Store.accounts()
+    var auto by remember { mutableStateOf(Store.autoBal) }
+    val df = remember { SimpleDateFormat("d MMM, h:mm a", Locale.getDefault()) }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Panel {
+                Text("Total in banks", color = MUTED)
+                Text(Notifier.fmt(a.sumOf { it.bal }), color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.Bold)
+                Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Battery uses bank balances", color = Color.White, modifier = Modifier.weight(1f))
+                    Switch(checked = auto, onCheckedChange = { auto = it; Store.autoBal = it; Store.save() })
+                }
+            }
+        }
+        if (a.isEmpty()) item { Text("No balances yet. They come from the Bal amount in bank SMS. Open Settings and allow SMS.", color = MUTED) }
+        items(a) { x ->
+            Panel {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(x.bank, color = Color.White, fontWeight = FontWeight.SemiBold)
+                        Text((if (x.acct.isNotBlank()) "A/c ••" + x.acct else "Account") + " · " + df.format(Date(x.ts)), color = MUTED, fontSize = 12.sp)
+                    }
+                    Text(Notifier.fmt(x.bal), color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SettingsTab(tick: Int, askPerm: () -> Unit, edit: () -> Unit) {
     val ctx = LocalContext.current
     var amt by remember { mutableStateOf("") }
     var who by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Panel {
+            Text("SMS permission: " + (if (smsOn(ctx)) "ON" else "OFF"), color = Color.White)
+            TextButton(onClick = { askPerm() }) { Text("Allow SMS and scan last 90 days", color = GREEN) }
+            TextButton(onClick = { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + ctx.packageName))) }) {
+                Text("Open app permissions", color = GREEN)
+            }
             Text("Notification access: " + (if (listenerOn(ctx)) "ON" else "OFF"), color = Color.White)
             TextButton(onClick = { openAccess(ctx) }) { Text("Open access settings", color = GREEN) }
             TextButton(onClick = edit) { Text("Edit income and balance", color = GREEN) }
-        }
-        Panel {
-            Text("Diagnostics", color = Color.White, fontWeight = FontWeight.Bold)
-            val ls = Store.lastSeen
-            Text("Last notification seen: " + (if (ls == 0L) "none yet" else SimpleDateFormat("d MMM, h:mm:ss a", Locale.getDefault()).format(Date(ls))),
-                color = MUTED, fontSize = 12.sp)
-            val lg = Store.logs()
-            if (lg.isEmpty()) Text("No money notifications seen yet.", color = MUTED, fontSize = 12.sp)
-            lg.forEach { Text(it, color = MUTED, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp)) }
         }
         Panel {
             Text("Add cash entry", color = Color.White, fontWeight = FontWeight.Bold)
@@ -323,6 +551,15 @@ fun SettingsTab(tick: Int, edit: () -> Unit) {
                     }
                 }
             }
+        }
+        Panel {
+            Text("Diagnostics", color = Color.White, fontWeight = FontWeight.Bold)
+            val ls = Store.lastSeen
+            Text("Last message seen: " + (if (ls == 0L) "none yet" else SimpleDateFormat("d MMM, h:mm:ss a", Locale.getDefault()).format(Date(ls))),
+                color = MUTED, fontSize = 12.sp)
+            val lg = Store.logs()
+            if (lg.isEmpty()) Text("No money messages seen yet.", color = MUTED, fontSize = 12.sp)
+            lg.forEach { Text(it, color = MUTED, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp)) }
         }
     }
 }
